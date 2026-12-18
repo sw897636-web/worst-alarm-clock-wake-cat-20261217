@@ -1,335 +1,354 @@
-#!/usr/bin/env python3
 """World's worst alarm clock vs. an impossibly sleepy orange cat.
 
-Pure standard library: a tiny scanline rasterizer (2x supersampled)
-plus a hand-written PNG encoder (zlib + struct). No text anywhere.
+Pure standard library: a tiny scanline rasterizer draws the scene at
+twice the final size, box-downsamples it for anti-aliasing, and writes
+a hand-encoded 1024x1024 PNG. No text appears anywhere in the picture.
 """
+
 import math
 import os
 import struct
 import zlib
 
-S = 2                 # supersampling factor
-W = H = 1024 * S
-buf = bytearray(W * H * 3)
+SIZE = 1024
+SS = 2
+S = SIZE * SS
+BUF = bytearray(S * S * 3)
 
 INK = (43, 32, 48)
-CREAM = (255, 241, 214)
-HALO = (255, 226, 165)
+CREAM_BG = (253, 240, 208)
+HALO = (251, 226, 160)
+CLOUD = (255, 255, 255)
+SUN = (255, 205, 54)
+SUN_RAY = (245, 166, 35)
+FLOOR = (127, 216, 207)
+FLOOR_IN = (168, 232, 224)
 RED = (232, 57, 53)
-RED_D = (178, 34, 38)
-FACE = (255, 250, 235)
-GOLD = (255, 183, 49)
-ORANGE = (247, 140, 40)
-ORANGE_D = (214, 102, 22)
-BELLY = (255, 205, 140)
-PINK = (255, 150, 160)
-TEAL = (32, 164, 155)
-TEAL_D = (18, 116, 112)
-TEAL_L = (120, 216, 205)
-BLUE = (90, 180, 240)
+RED_DARK = (178, 34, 38)
+FACE = (255, 248, 231)
+BELL = (255, 183, 40)
+BELL_HI = (255, 219, 120)
 WHITE = (255, 255, 255)
-YELLOW = (255, 205, 60)
+MOUTH = (122, 26, 34)
+TONGUE = (247, 140, 160)
+TEAL = (14, 149, 148)
+TEAL_DARK = (10, 110, 112)
+TEAL_LIGHT = (110, 219, 211)
+ORANGE = (247, 143, 45)
+ORANGE_DARK = (214, 104, 28)
+BELLY = (255, 220, 165)
+PINK = (249, 168, 168)
+NOSE = (244, 114, 140)
+BLUE = (84, 172, 235)
+STAR = (255, 214, 84)
 
 
-def span(y, x0, x1, c):
-    if y < 0 or y >= H:
+def span(y, x0, x1, color):
+    if y < 0 or y >= S:
         return
-    x0 = max(0, int(x0))
-    x1 = min(W, int(x1))
-    if x1 <= x0:
+    x0 = max(0, int(round(x0)))
+    x1 = min(S - 1, int(round(x1)))
+    if x1 < x0:
         return
-    i = (y * W + x0) * 3
-    buf[i:i + (x1 - x0) * 3] = bytes(c) * (x1 - x0)
+    start = (y * S + x0) * 3
+    BUF[start:start + (x1 - x0 + 1) * 3] = bytes(color) * (x1 - x0 + 1)
 
 
-def rect(x0, y0, x1, y1, c):
-    for y in range(int(y0 * S), int(y1 * S)):
-        span(y, x0 * S, x1 * S, c)
+def fill_all(color):
+    BUF[:] = bytes(color) * (S * S)
 
 
-def ell(cx, cy, rx, ry, c, rot=0.0):
-    cx, cy, rx, ry = cx * S, cy * S, rx * S, ry * S
-    if rot == 0.0:
-        for y in range(int(cy - ry), int(cy + ry) + 1):
-            t = (y - cy) / ry
-            if abs(t) >= 1.0:
-                continue
+def ellipse(cx, cy, rx, ry, color):
+    cx, cy, rx, ry = cx * SS, cy * SS, rx * SS, ry * SS
+    for y in range(int(cy - ry), int(cy + ry) + 1):
+        t = (y - cy) / ry
+        if -1.0 <= t <= 1.0:
             dx = rx * math.sqrt(1.0 - t * t)
-            span(y, cx - dx, cx + dx, c)
-        return
-    a = math.radians(rot)
-    ca, sa = math.cos(a), math.sin(a)
-    ext = math.sqrt((rx * ca) ** 2 + (ry * sa) ** 2)
-    exty = math.sqrt((rx * sa) ** 2 + (ry * ca) ** 2)
-    for y in range(int(cy - exty), int(cy + exty) + 1):
-        dy = y - cy
-        # solve ((x*ca+dy*sa)/rx)^2 + ((-x*sa+dy*ca)/ry)^2 = 1 for x
-        A = (ca / rx) ** 2 + (sa / ry) ** 2
-        B = 2.0 * dy * sa * ca * (1.0 / rx ** 2 - 1.0 / ry ** 2)
-        C = (dy * sa / rx) ** 2 + (dy * ca / ry) ** 2 - 1.0
-        disc = B * B - 4.0 * A * C
-        if disc < 0:
-            continue
-        sq = math.sqrt(disc)
-        span(y, cx + (-B - sq) / (2.0 * A), cx + (-B + sq) / (2.0 * A), c)
+            span(y, cx - dx, cx + dx, color)
 
 
-def oell(cx, cy, rx, ry, c, o=7, rot=0.0):
-    ell(cx, cy, rx + o, ry + o, INK, rot)
-    ell(cx, cy, rx, ry, c, rot)
+def ellipse_o(cx, cy, rx, ry, color, ow=7):
+    ellipse(cx, cy, rx + ow, ry + ow, INK)
+    ellipse(cx, cy, rx, ry, color)
 
 
-def poly(pts, c):
-    p = [(x * S, y * S) for x, y in pts]
-    ys = [q[1] for q in p]
+def polygon(points, color):
+    pts = [(x * SS, y * SS) for x, y in points]
+    ys = [p[1] for p in pts]
     for y in range(int(min(ys)), int(max(ys)) + 1):
-        xs = []
-        for i in range(len(p)):
-            x1, y1 = p[i]
-            x2, y2 = p[(i + 1) % len(p)]
+        hits = []
+        for i in range(len(pts)):
+            x1, y1 = pts[i]
+            x2, y2 = pts[(i + 1) % len(pts)]
             if (y1 <= y < y2) or (y2 <= y < y1):
-                xs.append(x1 + (y - y1) * (x2 - x1) / (y2 - y1))
-        xs.sort()
-        for i in range(0, len(xs) - 1, 2):
-            span(y, xs[i], xs[i + 1], c)
+                hits.append(x1 + (y - y1) * (x2 - x1) / (y2 - y1))
+        hits.sort()
+        for i in range(0, len(hits) - 1, 2):
+            span(y, hits[i], hits[i + 1], color)
 
 
-def opoly(pts, c, o=7):
-    poly(pts, c)
-    for i in range(len(pts)):
-        line(pts[i], pts[(i + 1) % len(pts)], o * 1.6, INK)
+def capsule_points(x1, y1, x2, y2, width):
+    ang = math.atan2(y2 - y1, x2 - x1)
+    r = width / 2.0
+    pts = []
+    for i in range(9):
+        a = ang - math.pi / 2 + i * math.pi / 8
+        pts.append((x2 + r * math.cos(a), y2 + r * math.sin(a)))
+    for i in range(9):
+        a = ang + math.pi / 2 + i * math.pi / 8
+        pts.append((x1 + r * math.cos(a), y1 + r * math.sin(a)))
+    return pts
 
 
-def line(p, q, w, c):
-    dx, dy = q[0] - p[0], q[1] - p[1]
-    n = math.hypot(dx, dy) or 1.0
-    nx, ny = -dy / n * w / 2.0, dx / n * w / 2.0
-    poly([(p[0] + nx, p[1] + ny), (q[0] + nx, q[1] + ny),
-          (q[0] - nx, q[1] - ny), (p[0] - nx, p[1] - ny)], c)
-    ell(p[0], p[1], w / 2.0, w / 2.0, c)
-    ell(q[0], q[1], w / 2.0, w / 2.0, c)
+def capsule(x1, y1, x2, y2, width, color):
+    polygon(capsule_points(x1, y1, x2, y2, width), color)
 
 
-def oline(p, q, w, c, o=6):
-    line(p, q, w + o * 2, INK)
-    line(p, q, w, c)
+def capsule_o(x1, y1, x2, y2, width, color, ow=6):
+    capsule(x1, y1, x2, y2, width + 2 * ow, INK)
+    capsule(x1, y1, x2, y2, width, color)
 
 
-def curve(p, ctrl, q, w, c):
-    steps = max(8, int(math.hypot(q[0] - p[0], q[1] - p[1]) / (w * 0.35)))
+def rot_ellipse(cx, cy, rx, ry, deg, color):
+    a = math.radians(deg)
+    pts = []
+    for i in range(56):
+        t = 2 * math.pi * i / 56
+        ex, ey = rx * math.cos(t), ry * math.sin(t)
+        pts.append((cx + ex * math.cos(a) - ey * math.sin(a),
+                    cy + ex * math.sin(a) + ey * math.cos(a)))
+    polygon(pts, color)
+
+
+def rot_ellipse_o(cx, cy, rx, ry, deg, color, ow=7):
+    rot_ellipse(cx, cy, rx + ow, ry + ow, deg, INK)
+    rot_ellipse(cx, cy, rx, ry, deg, color)
+
+
+def polygon_o(points, color, ow=6):
+    for i in range(len(points)):
+        x1, y1 = points[i]
+        x2, y2 = points[(i + 1) % len(points)]
+        capsule(x1, y1, x2, y2, 2 * ow, INK)
+    polygon(points, color)
+
+
+def arc(cx, cy, rx, ry, start_deg, end_deg, width, color):
+    steps = 28
+    prev = None
     for i in range(steps + 1):
-        t = i / steps
-        x = (1 - t) ** 2 * p[0] + 2 * (1 - t) * t * ctrl[0] + t * t * q[0]
-        y = (1 - t) ** 2 * p[1] + 2 * (1 - t) * t * ctrl[1] + t * t * q[1]
-        ell(x, y, w / 2.0, w / 2.0, c)
+        t = math.radians(start_deg + (end_deg - start_deg) * i / steps)
+        p = (cx + rx * math.cos(t), cy + ry * math.sin(t))
+        if prev is not None:
+            capsule(prev[0], prev[1], p[0], p[1], width, color)
+        prev = p
 
 
-def ocurve(p, ctrl, q, w, c, o=6):
-    curve(p, ctrl, q, w + o * 2, INK)
-    curve(p, ctrl, q, w, c)
+def drop(cx, cy, r, color):
+    pts = []
+    for i in range(25):
+        t = 2 * math.pi * i / 24
+        wob = 1.0 - 0.55 * max(0.0, -math.sin(t)) ** 2
+        pts.append((cx + r * wob * math.cos(t),
+                    cy + r * 1.35 * math.sin(t) - r * 0.35 * max(0.0, -math.sin(t))))
+    polygon_o(pts, color, ow=3)
 
 
-def arc(cx, cy, rx, ry, a0, a1, w, c):
-    steps = max(10, int(abs(a1 - a0) * max(rx, ry) / (w * 0.4)))
-    for i in range(steps + 1):
-        a = a0 + (a1 - a0) * i / steps
-        ell(cx + rx * math.cos(a), cy + ry * math.sin(a), w / 2.0, w / 2.0, c)
-
-
-def drop(x, y, r, c=BLUE):
-    poly([(x, y - r * 1.9), (x - r * 0.85, y + r * 0.3),
-          (x + r * 0.85, y + r * 0.3)], c)
-    ell(x, y + r * 0.25, r * 0.85, r * 0.8, c)
-
-
-def star(x, y, r, c=YELLOW):
+def sparkle(cx, cy, r, color):
     pts = []
     for i in range(8):
         a = math.pi / 4 * i - math.pi / 2
-        rr = r if i % 2 == 0 else r * 0.38
-        pts.append((x + rr * math.cos(a), y + rr * math.sin(a)))
-    poly(pts, c)
+        rad = r if i % 2 == 0 else r * 0.32
+        pts.append((cx + rad * math.cos(a), cy + rad * math.sin(a)))
+    polygon(pts, color)
 
 
 def draw():
-    # ---- room: cream wall, halo, high sun, rug ----
-    rect(0, 0, 1024, 1024, CREAM)
-    ell(730, 520, 375, 375, HALO)
-    for a in range(0, 360, 30):
-        r = math.radians(a)
-        line((905 + 78 * math.cos(r), 112 + 78 * math.sin(r)),
-             (905 + 108 * math.cos(r), 112 + 108 * math.sin(r)), 11, GOLD)
-    oell(905, 112, 62, 62, YELLOW, 6)
-    ell(150, 105, 78, 34, WHITE)
-    ell(205, 88, 58, 30, WHITE)
-    ell(512, 888, 480, 88, TEAL_L)
-    ell(512, 888, 398, 64, (165, 230, 220))
+    fill_all(CREAM_BG)
+    ellipse(705, 480, 365, 365, HALO)
 
-    # ---- bed the cat has melted into ----
-    rect(452, 712, 988, 848, INK)
-    rect(460, 720, 980, 840, TEAL)
-    rect(460, 792, 980, 840, TEAL_D)
-    oell(745, 712, 238, 54, WHITE, 6)
+    # the sun: it is plainly morning already
+    for i in range(12):
+        a = 2 * math.pi * i / 12
+        capsule(885 + 82 * math.cos(a), 118 + 82 * math.sin(a),
+                885 + 112 * math.cos(a), 118 + 112 * math.sin(a),
+                13, SUN_RAY)
+    ellipse_o(885, 118, 64, 64, SUN, ow=6)
+    # the sun has watched this for hours and is enjoying it
+    arc(862, 112, 13, 10, 185, 355, 7, INK)
+    arc(908, 112, 13, 10, 185, 355, 7, INK)
+    arc(885, 128, 20, 14, 20, 160, 7, INK)
 
-    # ---- cat tail curling up the right side ----
-    ocurve((935, 770), (1005, 650), (962, 520), 52, ORANGE, 7)
-    for t in (0.25, 0.5, 0.75):
-        x = (1 - t) ** 2 * 935 + 2 * (1 - t) * t * 1005 + t * t * 962
-        y = (1 - t) ** 2 * 770 + 2 * (1 - t) * t * 650 + t * t * 520
-        line((x - 24, y + 8), (x + 24, y - 8), 13, ORANGE_D)
+    # floor rug
+    ellipse(512, 912, 478, 98, FLOOR)
+    ellipse(512, 905, 405, 72, FLOOR_IN)
 
-    # ---- cat body: a melted orange puddle ----
-    oell(738, 678, 248, 168, ORANGE, 8)
-    ell(765, 718, 152, 104, BELLY)
-    arc(660, 640, 150, 105, math.radians(200), math.radians(320), 15, ORANGE_D)
-    arc(838, 612, 120, 88, math.radians(215), math.radians(330), 15, ORANGE_D)
-    # blanket tucked over the puddle: this cat is not getting up
-    poly([(498, 806), (552, 742), (700, 766), (852, 738), (958, 788),
-          (972, 848), (505, 848)], TEAL)
-    curve((498, 806), (560, 736), (700, 764), 13, INK)
-    curve((700, 764), (845, 732), (958, 788), 13, INK)
-    for x in (600, 720, 840):
-        star(x, 814, 17, TEAL_L)
+    # bed frame behind the cat
+    polygon_o([(452, 748), (972, 748), (972, 888), (452, 888)], TEAL_DARK, ow=6)
 
-    # ---- clock legs, mid-sprint ----
-    oline((245, 630), (168, 788), 30, RED_D, 6)
-    oline((362, 638), (448, 752), 30, RED_D, 6)
-    oell(138, 806, 64, 30, INK, 5, rot=-8)
-    oell(478, 768, 64, 30, INK, 5, rot=10)
-    ell(120, 796, 34, 13, (90, 80, 105), rot=-8)
+    # ---- the clock, already mid-meltdown (legs and waving arm first)
+    capsule_o(212, 622, 148, 788, 42, RED_DARK)
+    rot_ellipse_o(138, 818, 80, 37, -4, INK, ow=5)
+    ellipse(112, 806, 34, 14, (92, 78, 104))
+    # one foot kicked clean off the ground: the shove is winning
+    capsule_o(368, 618, 432, 702, 42, RED_DARK)
+    rot_ellipse_o(448, 726, 72, 34, -24, INK, ow=5)
 
-    # ---- clock left arm flailing up ----
-    ocurve((140, 515), (72, 455), (66, 368), 30, RED, 6)
-    for dx in (-24, 0, 24):
-        line((64 + dx, 318), (56 + dx * 1.6, 274), 21, INK)
-        line((64 + dx, 318), (56 + dx * 1.6, 274), 13, WHITE)
-    oell(64, 342, 40, 44, WHITE, 6, rot=-14)
+    capsule_o(138, 528, 72, 392, 40, RED)
+    for fx, fy in ((30, 292), (58, 282), (86, 296)):
+        capsule_o(62, 348, fx, fy, 19, WHITE, ow=4)
+    ellipse_o(62, 362, 43, 49, WHITE)
+    capsule_o(428, 438, 488, 364, 36, RED)
+    ellipse_o(496, 348, 37, 37, WHITE)
 
-    # ---- clock body and face ----
-    oell(298, 468, 182, 196, RED, 9)
-    ell(298, 468, 146, 160, FACE)
-    for k in range(12):
-        a = math.radians(k * 30)
-        ell(298 + 126 * math.cos(a), 468 + 141 * math.sin(a), 8, 8, INK)
+    # bells, hammer, and the noise made visible
+    capsule_o(212, 330, 172, 282, 20, INK, ow=2)
+    capsule_o(358, 330, 398, 282, 20, INK, ow=2)
+    # pale echoes: the bells are shaking faster than eyesight
+    rot_ellipse(140, 238, 98, 63, -38, (252, 214, 130))
+    rot_ellipse(432, 228, 98, 63, 38, (252, 214, 130))
+    rot_ellipse_o(162, 262, 98, 63, -27, BELL, ow=8)
+    rot_ellipse(150, 250, 52, 28, -27, BELL_HI)
+    rot_ellipse_o(410, 252, 98, 63, 27, BELL, ow=8)
+    rot_ellipse(398, 240, 52, 28, 27, BELL_HI)
+    capsule(285, 308, 285, 240, 15, INK)
+    ellipse_o(285, 228, 29, 29, RED_DARK, ow=6)
+    for x1, y1, x2, y2 in ((52, 196, 82, 228), (128, 150, 146, 190),
+                           (238, 142, 248, 184), (336, 142, 330, 184),
+                           (452, 158, 430, 196), (516, 226, 480, 246),
+                           (30, 300, 66, 312)):
+        capsule(x1, y1, x2, y2, 13, TEAL_DARK)
 
-    # bells + hammer, rattling apart
-    oline((205, 330), (172, 282), 20, INK, 0)
-    oline((392, 330), (428, 278), 20, INK, 0)
-    line((298, 300), (298, 252), 15, INK)
-    oell(298, 240, 24, 24, RED_D, 5)
-    oell(158, 262, 82, 50, GOLD, 7, rot=-34)
-    oell(442, 252, 82, 50, GOLD, 7, rot=34)
-    ell(138, 244, 40, 18, (255, 215, 120), rot=-34)
-    ell(422, 234, 40, 18, (255, 215, 120), rot=34)
-    for cx, cy, base in ((158, 262, 0), (442, 252, 0)):
-        for da in (-65, -35, 35, 65):
-            a = math.radians(base + da - 90)
-            line((cx + 105 * math.cos(a), cy + 92 * math.sin(a)),
-                 (cx + 140 * math.cos(a), cy + 126 * math.sin(a)), 10, TEAL_D)
+    # clock body and face (dot ticks only, never numerals)
+    ellipse_o(285, 475, 188, 188, RED, ow=9)
+    ellipse(285, 475, 158, 158, INK)
+    ellipse(285, 475, 151, 151, FACE)
+    for i in range(12):
+        a = 2 * math.pi * i / 12
+        ellipse(285 + 128 * math.cos(a), 475 + 128 * math.sin(a), 9, 9, INK)
+    capsule(178, 384, 256, 416, 19, INK)
+    capsule(392, 384, 314, 416, 19, INK)
+    ellipse_o(226, 458, 43, 53, WHITE, ow=6)
+    ellipse_o(346, 458, 43, 53, WHITE, ow=6)
+    ellipse(244, 466, 16, 21, INK)
+    ellipse(364, 466, 16, 21, INK)
+    ellipse(250, 458, 6, 8, WHITE)
+    ellipse(370, 458, 6, 8, WHITE)
+    ellipse_o(285, 578, 59, 69, MOUTH, ow=6)
+    polygon([(250, 522), (320, 522), (320, 552), (250, 552)], WHITE)
+    capsule(285, 522, 285, 552, 6, INK)
+    ellipse(285, 618, 37, 26, TONGUE)
+    ellipse_o(285, 506, 13, 13, RED, ow=4)
 
-    # frantic face: bulging eyes locked on the cat, shouting mouth
-    line((196, 352), (262, 378), 16, INK)
-    line((398, 352), (334, 378), 16, INK)
-    oell(243, 425, 36, 45, WHITE, 6)
-    oell(350, 425, 36, 45, WHITE, 6)
-    ell(262, 430, 14, 17, INK)
-    ell(368, 430, 14, 17, INK)
-    ell(267, 423, 5, 6, WHITE)
-    ell(373, 423, 5, 6, WHITE)
-    oell(298, 552, 54, 64, (120, 22, 30), 6)
-    ell(298, 588, 36, 26, PINK)
-    rect(262, 496, 334, 522, WHITE)
-    line((298, 496), (298, 522), 6, INK)
-    ell(298, 488, 11, 11, RED_D)
-    # sweat flying off
-    drop(96, 420, 17)
-    drop(128, 330, 14)
-    drop(492, 352, 15)
-    drop(70, 545, 13)
+    # ---- the cat: a warm orange landslide of sleep
+    capsule_o(918, 716, 958, 566, 56, ORANGE)
+    capsule(934, 640, 962, 632, 12, ORANGE_DARK)
+    capsule(946, 588, 970, 582, 12, ORANGE_DARK)
+    ellipse_o(705, 668, 262, 216, ORANGE, ow=8)
+    ellipse(722, 742, 152, 104, BELLY)
 
-    # ---- cat head: blissfully, defiantly asleep ----
-    opoly([(570, 345), (588, 178), (688, 285)], ORANGE, 7)
-    opoly([(782, 282), (884, 174), (898, 345)], ORANGE, 7)
-    poly([(600, 312), (610, 220), (656, 285)], PINK)
-    poly([(812, 280), (862, 218), (870, 312)], PINK)
-    oell(728, 425, 192, 166, ORANGE, 8)
-    for x in (678, 728, 778):
-        line((x, 292), (x, 332), 14, ORANGE_D)
-    ell(612, 512, 40, 24, (255, 178, 150))
-    ell(848, 512, 40, 24, (255, 178, 150))
-    # closed happy eyes, tiny nose, smug smile, drool
-    arc(652, 448, 40, 34, math.radians(185), math.radians(355), 13, INK)
-    arc(806, 448, 40, 34, math.radians(185), math.radians(355), 13, INK)
-    arc(652, 392, 34, 24, math.radians(200), math.radians(340), 9, ORANGE_D)
-    arc(806, 392, 34, 24, math.radians(200), math.radians(340), 9, ORANGE_D)
-    opoly([(706, 482), (750, 482), (728, 508)], PINK, 4)
-    arc(700, 512, 30, 24, math.radians(15), math.radians(150), 10, INK)
-    arc(758, 512, 30, 24, math.radians(30), math.radians(165), 10, INK)
-    drop(782, 556, 15, (150, 215, 250))
-    for sx, sy, ex, ey in ((590, 492, 512, 472), (592, 522, 518, 530),
-                           (868, 492, 946, 472), (866, 522, 940, 530)):
-        line((sx, sy), (ex, ey), 7, INK)
-    # earmuffs: the whole problem, worn proudly
-    arc(728, 425, 204, 178, math.radians(178), math.radians(362), 26, TEAL_D)
-    oell(534, 438, 44, 70, TEAL, 7)
-    oell(922, 438, 44, 70, TEAL, 7)
-    ell(534, 438, 24, 46, TEAL_L)
-    ell(922, 438, 24, 46, TEAL_L)
-    star(596, 300, 24)
-    star(884, 318, 19)
-    star(958, 428, 16)
+    polygon_o([(548, 312), (578, 148), (664, 258)], ORANGE, ow=7)
+    polygon([(578, 272), (592, 196), (632, 252)], PINK)
+    polygon_o([(752, 258), (852, 148), (874, 314)], ORANGE, ow=7)
+    polygon([(792, 252), (840, 196), (848, 274)], PINK)
+    ellipse_o(705, 442, 216, 196, ORANGE, ow=8)
+    for sx in (655, 705, 755):
+        capsule(sx, 282, sx, 330, 17, ORANGE_DARK)
+    arc(618, 408, 40, 26, 200, 340, 11, ORANGE_DARK)
+    arc(796, 408, 40, 26, 200, 340, 11, ORANGE_DARK)
 
-    # ---- clock's other arm, desperately tugging the earmuff off ----
-    ocurve((448, 540), (486, 478), (498, 424), 30, RED, 6)
-    for dy in (-26, 0, 26):
-        line((512, 402 + dy), (546, 398 + dy * 1.3), 20, INK)
-        line((512, 402 + dy), (546, 398 + dy * 1.3), 12, WHITE)
-    oell(498, 402, 36, 42, WHITE, 6, rot=16)
+    # earmuffs: the whole strategy, worn proudly
+    arc(705, 452, 228, 218, 178, 362, 40, INK)
+    arc(705, 452, 228, 218, 178, 362, 27, TEAL)
+    ellipse_o(498, 472, 49, 74, TEAL, ow=7)
+    ellipse(498, 472, 27, 48, TEAL_LIGHT)
+    ellipse_o(912, 472, 49, 74, TEAL, ow=7)
+    ellipse(912, 472, 27, 48, TEAL_LIGHT)
+    # blissful face
+    arc(620, 462, 43, 34, 185, 355, 13, INK)
+    arc(794, 462, 43, 34, 185, 355, 13, INK)
+    ellipse(576, 542, 43, 24, PINK)
+    ellipse(838, 542, 43, 24, PINK)
+    polygon_o([(688, 514), (726, 514), (707, 539)], NOSE, ow=4)
+    arc(683, 538, 25, 20, 15, 165, 9, INK)
+    arc(731, 538, 25, 20, 15, 165, 9, INK)
+    drop(752, 582, 13, BLUE)
+    for x1, y1, x2, y2 in ((824, 520, 884, 508), (826, 546, 888, 546),
+                           (820, 570, 876, 584)):
+        capsule(x1, y1, x2, y2, 6, INK)
+    # sound waves ricochet off the earmuff, unheard
+    arc(438, 372, 26, 40, -60, 60, 9, TEAL_DARK)
 
-    # ---- cat paw calmly squashing the clock's face away ----
-    ocurve((578, 648), (512, 578), (486, 508), 56, ORANGE, 7)
-    oell(472, 486, 60, 44, ORANGE, 7, rot=-24)
-    for dx in (-30, -4, 22):
-        line((448 + dx, 462), (440 + dx, 492), 8, ORANGE_D)
-    # other paw draped over the belly
-    oell(852, 706, 66, 42, ORANGE, 7, rot=22)
-    for dx in (-28, 0, 28):
-        line((852 + dx, 724), (858 + dx, 694), 8, ORANGE_D)
+    # blanket tucked to the chin of the problem
+    blanket = [(462, 800), (560, 772), (680, 792), (800, 770),
+               (900, 788), (962, 802), (962, 888), (462, 888)]
+    polygon_o(blanket, TEAL, ow=6)
+    for sx, sy in ((560, 838), (712, 848), (856, 838)):
+        sparkle(sx, sy, 17, TEAL_LIGHT)
+    rot_ellipse_o(848, 762, 80, 53, -18, ORANGE, ow=7)
+    for tx in (822, 850, 878):
+        capsule(tx, 742, tx - 8, 768, 9, ORANGE_DARK)
+    ellipse_o(606, 806, 58, 40, ORANGE, ow=6)
+
+    # one soft paw, pushing the whole emergency away
+    capsule_o(592, 652, 462, 548, 80, ORANGE, ow=7)
+    rot_ellipse_o(446, 538, 60, 49, -24, ORANGE, ow=7)
+    for tx, ty in ((420, 516), (446, 508), (472, 514)):
+        capsule(tx, ty, tx - 6, ty + 24, 9, ORANGE_DARK)
+
+    # stress ticks where the paw dents the rim, and the clock
+    # sliding backwards under a push it cannot answer
+    for x1, y1, x2, y2 in ((398, 478, 420, 500), (402, 600, 424, 580)):
+        capsule(x1, y1, x2, y2, 9, INK)
+    for x1, y1, x2, y2 in ((18, 470, 74, 470), (8, 540, 70, 540),
+                           (24, 612, 80, 612)):
+        capsule(x1, y1, x2, y2, 11, TEAL_DARK)
+
+    # sweat flying off the clock; none off the cat
+    drop(96, 438, 16, BLUE)
+    drop(62, 566, 14, BLUE)
+    drop(492, 288, 13, BLUE)
+    drop(150, 668, 13, BLUE)
 
 
-def encode_png():
-    raw = bytearray()
-    for y in range(1024):
-        raw.append(0)
-        r0 = (2 * y) * W * 3
-        r1 = r0 + W * 3
-        row = bytearray(1024 * 3)
-        for x in range(1024):
-            i0 = r0 + x * 6
-            i1 = r1 + x * 6
-            j = x * 3
-            row[j] = (buf[i0] + buf[i0 + 3] + buf[i1] + buf[i1 + 3]) >> 2
-            row[j + 1] = (buf[i0 + 1] + buf[i0 + 4] + buf[i1 + 1] + buf[i1 + 4]) >> 2
-            row[j + 2] = (buf[i0 + 2] + buf[i0 + 5] + buf[i1 + 2] + buf[i1 + 5]) >> 2
-        raw += row
+def downsample():
+    out = bytearray(SIZE * SIZE * 3)
+    for y in range(SIZE):
+        r0 = (2 * y) * S * 3
+        r1 = r0 + S * 3
+        o = y * SIZE * 3
+        for x in range(SIZE):
+            i0 = r0 + 6 * x
+            i1 = r1 + 6 * x
+            j = o + 3 * x
+            out[j] = (BUF[i0] + BUF[i0 + 3] + BUF[i1] + BUF[i1 + 3]) >> 2
+            out[j + 1] = (BUF[i0 + 1] + BUF[i0 + 4] + BUF[i1 + 1] + BUF[i1 + 4]) >> 2
+            out[j + 2] = (BUF[i0 + 2] + BUF[i0 + 5] + BUF[i1 + 2] + BUF[i1 + 5]) >> 2
+    return bytes(out)
 
-    def chunk(tag, data):
-        return (struct.pack(">I", len(data)) + tag + data
-                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
 
-    ihdr = struct.pack(">IIBBBBB", 1024, 1024, 8, 2, 0, 0, 0)
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
-            + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
-            + chunk(b"IEND", b""))
+def chunk(kind, data):
+    return (struct.pack(">I", len(data)) + kind + data
+            + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+
+
+def write_png(path, rgb):
+    stride = SIZE * 3
+    raw = b"".join(b"\x00" + rgb[y * stride:(y + 1) * stride]
+                   for y in range(SIZE))
+    png = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", SIZE, SIZE, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(raw, 9))
+           + chunk(b"IEND", b""))
+    with open(path, "wb") as fh:
+        fh.write(png)
 
 
 def main():
     draw()
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
     os.makedirs(out_dir, exist_ok=True)
-    with open(os.path.join(out_dir, "entry.png"), "wb") as f:
-        f.write(encode_png())
+    write_png(os.path.join(out_dir, "entry.png"), downsample())
 
 
 if __name__ == "__main__":
